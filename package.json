@@ -1,6 +1,6 @@
 {
 	"name": "@philippdormann/mensamax-api",
-	"version": "3.0.3",
+	"version": "3.1.0",
 	"license": "MIT",
 	"repository": "https://github.com/philippdormann/mensamax-api",
 	"author": {
@@ -16,22 +16,18 @@
 		"parser"
 	],
 	"description": "MensaMax-API. Simple APIs for using MensaMax data in modern applications",
+	"type": "module",
 	"main": "main.js",
 	"scripts": {
 		"format": "prettier --write ."
 	},
 	"files": [
-		"institutions.json",
 		"api/parser.js",
 		"api/fetcher.js",
 		"main.js"
 	],
 	"dependencies": {
-		"axios": "^1.7.9",
-		"axios-cookiejar-support": "^6.0.5",
-		"cheerio": "1.2.0",
-		"dotenv": "latest",
-		"ioredis": "^5.4.2",
-		"tough-cookie": "^6.0.1"
+		"cheerio": "^1.2.0",
+		"fetch-cookie": "^3.2.1"
 	}
 }

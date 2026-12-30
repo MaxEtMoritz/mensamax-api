@@ -1,24 +1,6 @@
-require('dotenv').config();
-const cheerio = require('cheerio');
-const axios = require('axios');
-const { wrapper } = require('axios-cookiejar-support');
-const { CookieJar } = require('tough-cookie');
-const institutions = require('../institutions.json');
-const jar = new CookieJar();
-const client = wrapper(axios.create({ jar, timeout: 30_000 }));
-// =========
-process.env.CACHE_TIME_MINUTES = parseInt(process.env.CACHE_TIME_MINUTES || 1);
-// =========
-let redisclient = undefined;
-if (process.env.CACHE === 'redis') {
-	if (process.env.CACHE_REDIS_URL) {
-		const Redis = require('ioredis');
-		redisclient = new Redis(process.env.CACHE_REDIS_URL);
-	} else {
-		process.env.CACHE = 'memory';
-	}
-}
-const mensaplanCache = [];
+import { load } from 'cheerio';
+import makeFetchCookie from 'fetch-cookie';
+const fetchCookie = makeFetchCookie(fetch);
 // =========
 function getCalendarWeek() {
 	Date.prototype.getWeek = function () {
@@ -42,90 +24,27 @@ function getCalendarWeek() {
 	return new Date().getWeek();
 }
 // =========
-function updateCacheItem(key, data) {
-	if (process.env.CACHE === 'redis') {
-		redisclient.set(key, data, 'EX', process.env.CACHE_TIME_MINUTES * 60);
-	} else {
-		mensaplanCache.push({
-			ts: Date.now(),
-			data,
-			key
-		});
-	}
-}
-async function getCacheItem(key) {
-	return new Promise(async (resolve, reject) => {
-		if (process.env.CACHE === 'redis') {
-			let cacheItem = await redisclient.get(key);
-			if (cacheItem) {
-				resolve({ data: cacheItem });
-			} else {
-				resolve(undefined);
-			}
-		} else {
-			const expiry =
-				Date.now() - process.env.CACHE_TIME_MINUTES * 60 * 1000;
-			const cacheItem = mensaplanCache.find(
-				(i) => i.ts > expiry && i.key === key
-			);
-			if (cacheItem) {
-				resolve(cacheItem);
-			} else {
-				resolve(undefined);
-			}
-		}
-	});
-}
 /**
- * @returns {string} base url of provider
+ * Requests the mensaplan from Mensamax.
+ * @param {Object} options the request options
+ * @param {string} options.p the project
+ * @param {string} options.e the institution
+ * @param {string} options.provider the provider
+ * @param {number} [options.kw=getCalendarWeek()] the calendar week (used to request a specific one or the next one)
+ * @param {boolean} [options.auth=false] do a login request (used internally)
+ * @param {boolean} [options.nextWeek=false] request the next week
+ * @param {string} [options.__EVENTVALIDATION=''] last request state
+ * @param {string} [options.__VIEWSTATE=''] last request state
+ * @param {string} [options.__VIEWSTATEGENERATOR=''] last request state
+ * @returns {Promise<{
+ * __EVENTVALIDATION:string,
+ * __VIEWSTATE:string,
+ * __VIEWSTATEGENERATOR:string,
+ * kw:string,
+ * data:string
+ * }>} html content + previous state of mensaplan
  */
-function getProvider({ p, e }) {
-	const f = institutions.find(function (ins) {
-		return ins.project === p && ins.facility === e;
-	});
-	return f.provider;
-}
-/**
- * @returns {{__EVENTVALIDATION:string,__VIEWSTATE:string,__VIEWSTATEGENERATOR:string,kw:string,data:string}} (cache-backed) html content of mensaplan
- */
-function getMensaPlanHTML({ p, e, kw = getCalendarWeek(), provider = undefined, __EVENTVALIDATION=undefined, __VIEWSTATE=undefined, __VIEWSTATEGENERATOR=undefined, nextWeek=false }) {
-	return new Promise(async function (resolve, reject) {
-		if(!provider)
-			provider = getProvider({ p, e });
-		if (!provider) {
-			reject('404');
-		}
-		if(nextWeek){
-			kw++
-		}
-		let cache = undefined;
-		if (process.env.CACHE !== 'none') {
-			cache = await getCacheItem(`${p}_${e}_${provider}_${kw}`);
-		}
-		if (cache) {
-			resolve(cache.data);
-		} else {
-			const d = await fetchHTML({
-				p,
-				e,
-				provider,
-				kw,
-				auth: Boolean(__EVENTVALIDATION) && Boolean(__VIEWSTATE) && Boolean(__VIEWSTATEGENERATOR),
-				nextWeek,
-				__EVENTVALIDATION,
-				__VIEWSTATE,
-				__VIEWSTATEGENERATOR
-			});
-			updateCacheItem(`${p}_${e}_${provider}_${kw}`, d);
-			resolve(d);
-		}
-	});
-}
-// =========
-/**
- * @returns {Promise<{__EVENTVALIDATION:string,__VIEWSTATE:string,__VIEWSTATEGENERATOR:string,kw:string,data:string}>} html content + previous state of mensaplan
- */
-async function fetchHTML({
+export async function fetchHTML({
 	p,
 	e,
 	provider,
@@ -137,11 +56,11 @@ async function fetchHTML({
 	__VIEWSTATEGENERATOR = ''
 }) {
 	if (!provider) {
-		provider = getProvider({ p, e });
+		throw new Error('provider not specified.');
 	}
 	let requestData = undefined;
 	let requestMethod = 'GET';
-	let url = `https://${provider}/LOGINPLAN.ASPX`;
+	let url = `https://${provider}/LOGINPLAN.ASPX?p=${encodeURIComponent(p)}&e=${encodeURIComponent(e)}`;
 	if (auth === true) {
 		requestData = {
 			__VIEWSTATE,
@@ -152,39 +71,42 @@ async function fetchHTML({
 		requestMethod = 'POST';
 	}
 	if (nextWeek) {
-		if(!requestData)
-			requestData = {}
+		if (!requestData) requestData = {};
 		requestData.btnVor = '>';
 		requestData.__EVENTARGUMENT = '';
 		requestData.__EVENTTARGET = '';
 		url = `https://${provider}/mensamax/Wochenplan/WochenplanExtern/WochenPlanExternForm.aspx`;
 	}
 	//console.debug('requesting', requestMethod, url, requestData, p, e)
-	const { data } = await client.request({
-		url,
-		params: { p, e },
+	let response = await fetchCookie(url, {
 		method: requestMethod,
 		headers: {
 			'Content-Type': 'application/x-www-form-urlencoded'
 		},
-		data: requestData
+		body:
+			typeof requestData === 'object'
+				? JSON.stringify(requestData)
+				: undefined,
+		signal: AbortSignal.timeout(30_000)
 	});
-	if(data.includes('Ihre Sitzung ist abgelaufen')){
-		// establish new session
-		// maybe rate limit?
-		console.debug('session expired')
-		await new Promise(resolve=>setTimeout(resolve,2000));
-		return await fetchHTML({
-			p,
-			e,
-			provider,
-			kw,
-			nextWeek
-		})
+	let data;
+	try {
+		data = await response.text();
+	} catch {
+		if (!response.ok) throw new Error('MensaMax Error ' + response.status);
+		else throw new Error('No response text received');
 	}
-	const $ = cheerio.load(data);
-	if($('#lblHinweis').text() || $('#lblFehler').text())
-		throw new Error('MensaMax Error: ' + $('#lblHinweis').text() || $('#lblFehler').text())
+	if (data.includes('Ihre Sitzung ist abgelaufen')) {
+		throw new Error(
+			'Session expired error. Maybe you tried to fetch in parallel for the same provider???'
+		);
+	}
+	const $ = load(data);
+	if ($('#lblHinweis').text() || $('#lblFehler').text())
+		throw new Error(
+			'MensaMax Error: ' + $('#lblHinweis').text() ||
+				$('#lblFehler').text()
+		);
 	__EVENTVALIDATION = $('#__EVENTVALIDATION').val();
 	__VIEWSTATE = $('#__VIEWSTATE').val();
 	__VIEWSTATEGENERATOR = $('#__VIEWSTATEGENERATOR').val();
@@ -200,34 +122,33 @@ async function fetchHTML({
 			__VIEWSTATEGENERATOR
 		});
 	}
-	//
-	let kwText = $('#lblWoche').text()
-	if(!kwText.match(/\(KW(\d+)\)/))
-		throw new Error('MensaMax Error: '+$('#lblFehler').text())
-	kwText = kwText.match(/\(KW(\d+)\)/)[1]
-	/*if (kwText.includes(`(KW${kw})`))*/ return {__EVENTVALIDATION, __VIEWSTATE, __VIEWSTATEGENERATOR, data, kw: kwText};
-	return await fetchHTML({
-		p,
-		e,
-		provider,
-		kw,
-		auth: true,
-		nextWeek: true,
+	let kwText = $('#lblWoche').text();
+	if (!kwText.match(/\(KW(\d+)\)/))
+		throw new Error('MensaMax Error: ' + $('#lblFehler').text());
+	kwText = kwText.match(/\(KW(\d+)\)/)[1];
+	if (!response.ok) throw new Error(`HTTP Error ${response.status}: ${data}`);
+	return {
 		__EVENTVALIDATION,
 		__VIEWSTATE,
-		__VIEWSTATEGENERATOR
-	});
+		__VIEWSTATEGENERATOR,
+		data,
+		kw: kwText
+	};
 }
 
-async function fetchImpressum(provider, p, e){
-	const response = await client.request({
-		url: `https://${provider}/ImpressumForm.aspx`,
-		params: { projekt:p, einrichtung:e },
-		method: 'GET',
-	});
-	if(response.status != 200) throw new Error(`HTTP ${response.status} - ${response.statusText}`)
-	return response.data;
+/**
+ * Request the imprint page from MensaMax
+ * @param {string} provider the provider
+ * @param {string} p the project
+ * @param {string} e the institution
+ * @returns html response for the imprint page
+ */
+export async function fetchImpressum(provider, p, e) {
+	const response = await fetchCookie(
+		`https://${provider}/ImpressumForm.aspx?projekt=${encodeURIComponent(p)}&einrichtung=${encodeURIComponent(e)}`,
+		{ signal: AbortSignal.timeout(30_000) }
+	);
+	if (response.status != 200)
+		throw new Error(`HTTP ${response.status} - ${response.statusText}`);
+	return await response.text();
 }
-exports.getMensaPlanHTML = getMensaPlanHTML;
-exports.fetchHTML = fetchHTML;
-exports.fetchImpressum = fetchImpressum;
